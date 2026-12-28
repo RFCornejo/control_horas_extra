@@ -16,6 +16,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import db  # noqa: E402
+import email_service  # noqa: E402
 from utils import (  # noqa: E402
     MONTH_NAMES_ES,
     build_month_calendar_html,
@@ -1098,6 +1099,14 @@ def page_solicitudes_bloqueos() -> None:
                 "Ingresa con tu usuario y contraseña autorizados para habilitar los botones de aprobación.",
             )
 
+    flash = st.session_state.pop("approval_mail_flash", None)
+    if flash is not None:
+        ok_mail, msg_mail = flash
+        if ok_mail:
+            st.success(f"Solicitud aprobada. {msg_mail}")
+        else:
+            st.warning(f"Solicitud aprobada, pero no se pudo enviar el correo: {msg_mail}")
+
     pending = [r for r in all_reqs if r["status"] == db.STATUS_PENDIENTE]
     st.markdown(f"### ⏳ Solicitudes pendientes ({len(pending)})")
 
@@ -1137,7 +1146,8 @@ def page_solicitudes_bloqueos() -> None:
                                     db.decide_compensation_request(
                                         r["id"], db.STATUS_APROBADO, actor=current_actor(), decision_note=note_dec
                                     )
-                                    st.success("Solicitud aprobada.")
+                                    ok_mail, msg_mail = email_service.notify_compensation_approved(r["id"])
+                                    st.session_state["approval_mail_flash"] = (ok_mail, msg_mail)
                                     st.rerun()
                                 except db.DomainError as exc:
                                     st.error(str(exc))
@@ -1437,6 +1447,128 @@ def page_empleados_ajustes() -> None:
                     st.rerun()
                 except db.DomainError as exc:
                     st.error(str(exc))
+
+        st.divider()
+        st.markdown("#### 📧 Notificaciones por correo al aprobar")
+        st.caption(
+            "Al aprobar horas o días en compensación se envía un correo automático a los destinatarios principales. "
+            "Cuando solicita un **Almacenero**, se copia automáticamente (`CC`) a todos los almaceneros activos."
+        )
+        email_enabled_cur = cfg.get("email_enabled", "1") == "1"
+        email_mode_cur = cfg.get("email_mode", "outlook")
+        mode_options = ["outlook", "smtp"]
+        mode_labels = {
+            "outlook": "Outlook de escritorio (Windows, automático sin contraseña)",
+            "smtp": "Servidor SMTP (Microsoft 365 / Gmail / otro)",
+        }
+
+        em_enabled = st.checkbox(
+            "Enviar correo automáticamente al aprobar solicitudes",
+            value=email_enabled_cur,
+            key="cfg_email_enabled",
+        )
+        em_to = st.text_input(
+            "Destinatarios principales (Para / To, separados por coma)",
+            value=cfg.get("email_to", "lcruz@mitsuiautomotriz.com, lvelasco@mitsuiautomotriz.com"),
+            key="cfg_email_to",
+        )
+        em_mode = st.selectbox(
+            "Método de envío",
+            options=mode_options,
+            index=mode_options.index(email_mode_cur) if email_mode_cur in mode_options else 0,
+            format_func=lambda m: mode_labels[m],
+            key="cfg_email_mode",
+        )
+
+        if em_mode == "smtp":
+            c_sh, c_sp, c_st = st.columns([2.2, 1, 1])
+            with c_sh:
+                em_host = st.text_input(
+                    "Servidor SMTP",
+                    value=cfg.get("smtp_host", "smtp.office365.com"),
+                    key="cfg_smtp_host",
+                )
+            with c_sp:
+                em_port = st.number_input(
+                    "Puerto",
+                    min_value=1,
+                    max_value=65535,
+                    value=int(cfg.get("smtp_port", "587") or 587),
+                    step=1,
+                    key="cfg_smtp_port",
+                )
+            with c_st:
+                st.write("")
+                st.write("")
+                em_tls = st.checkbox(
+                    "STARTTLS",
+                    value=cfg.get("smtp_use_tls", "1") == "1",
+                    key="cfg_smtp_tls",
+                )
+            c_su, c_spw = st.columns(2)
+            with c_su:
+                em_user = st.text_input(
+                    "Correo remitente",
+                    value=cfg.get("smtp_user", ""),
+                    placeholder="tu_correo@mitsuiautomotriz.com",
+                    key="cfg_smtp_user",
+                )
+            with c_spw:
+                em_pass = st.text_input(
+                    "Contraseña / Contraseña de aplicación",
+                    value=cfg.get("smtp_password", ""),
+                    type="password",
+                    key="cfg_smtp_pass",
+                )
+        else:
+            em_host = cfg.get("smtp_host", "smtp.office365.com")
+            em_port = int(cfg.get("smtp_port", "587") or 587)
+            em_tls = cfg.get("smtp_use_tls", "1") == "1"
+            em_user = cfg.get("smtp_user", "")
+            em_pass = cfg.get("smtp_password", "")
+
+        if st.button("Guardar configuración de correo", type="primary", key="save_email_cfg"):
+            try:
+                db.update_email_settings(
+                    email_enabled=em_enabled,
+                    email_mode=em_mode,
+                    email_to=em_to,
+                    smtp_host=em_host,
+                    smtp_port=int(em_port),
+                    smtp_user=em_user,
+                    smtp_password=em_pass,
+                    smtp_use_tls=em_tls,
+                    actor=current_actor(),
+                )
+                st.success("✅ Configuración de correo guardada.")
+                st.rerun()
+            except db.DomainError as exc:
+                st.error(str(exc))
+
+        with st.expander("🧪 Probar envío de correo"):
+            test_target = st.text_input(
+                "Enviar correo de prueba a",
+                value=em_user or "",
+                placeholder="ejemplo@mitsuiautomotriz.com",
+                key="test_email_target",
+            )
+            if st.button("Enviar prueba ahora", key="btn_test_email"):
+                test_cfg = {
+                    **cfg,
+                    "email_enabled": "1",
+                    "email_mode": em_mode,
+                    "email_to": em_to,
+                    "smtp_host": em_host,
+                    "smtp_port": str(int(em_port)),
+                    "smtp_user": em_user,
+                    "smtp_password": em_pass,
+                    "smtp_use_tls": "1" if em_tls else "0",
+                }
+                ok_t, msg_t = email_service.send_test_email(test_cfg, test_target)
+                if ok_t:
+                    st.success(f"✅ {msg_t}")
+                else:
+                    st.error(msg_t)
 
         st.divider()
         st.markdown("#### 🔐 Cambiar usuario y contraseña de registro / aprobación")

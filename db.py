@@ -64,6 +64,14 @@ DEFAULT_CONFIG: dict[str, str] = {
     "sat_start_hour": "08:00",
     "sat_end_hour": "13:00",
     "auth_username": DEFAULT_AUTH_USERNAME,
+    "email_enabled": "1",
+    "email_mode": "outlook",
+    "email_to": "lcruz@mitsuiautomotriz.com, lvelasco@mitsuiautomotriz.com",
+    "smtp_host": "smtp.office365.com",
+    "smtp_port": "587",
+    "smtp_user": "",
+    "smtp_password": "",
+    "smtp_use_tls": "1",
 }
 
 PBKDF2_ITERATIONS = 200_000
@@ -349,6 +357,82 @@ def update_settings(
             "actualizacion_ajustes",
             f"Org='{clean_org}', L-V {updates['work_start_hour']}-{updates['work_end_hour']}, "
             f"Sáb {updates['sat_start_hour']}-{updates['sat_end_hour']}",
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def update_email_settings(
+    email_enabled: bool,
+    email_mode: str,
+    email_to: str,
+    smtp_host: str = "smtp.office365.com",
+    smtp_port: int | str = 587,
+    smtp_user: str = "",
+    smtp_password: str = "",
+    smtp_use_tls: bool = True,
+    actor: str = "usuario",
+    db_path: Path | str | None = None,
+) -> None:
+    """Guarda la configuración de notificaciones por correo al aprobar compensaciones."""
+    mode = (email_mode or "outlook").strip().lower()
+    if mode not in ("outlook", "smtp"):
+        raise DomainError("Método de envío inválido (use 'outlook' o 'smtp').")
+
+    raw_to = (email_to or "").replace(";", ",")
+    to_list = [_validate_email(part) for part in raw_to.split(",") if part.strip()]
+    if email_enabled and not to_list:
+        raise DomainError("Debe indicar al menos un destinatario principal (Para).")
+
+    try:
+        port_num = int(smtp_port)
+    except (TypeError, ValueError) as exc:
+        raise DomainError("El puerto SMTP debe ser un número entero.") from exc
+    if not (1 <= port_num <= 65535):
+        raise DomainError("El puerto SMTP debe estar entre 1 y 65535.")
+
+    clean_host = (smtp_host or "").strip()
+    clean_user = (smtp_user or "").strip()
+    if clean_user:
+        clean_user = _validate_email(clean_user)
+
+    if email_enabled and mode == "smtp":
+        if not clean_host:
+            raise DomainError("Debe indicar el servidor SMTP.")
+        if not clean_user:
+            raise DomainError("Debe indicar el correo remitente SMTP.")
+        if not (smtp_password or "").strip():
+            raise DomainError("Debe indicar la contraseña SMTP.")
+
+    updates = {
+        "email_enabled": "1" if email_enabled else "0",
+        "email_mode": mode,
+        "email_to": ", ".join(to_list),
+        "smtp_host": clean_host or "smtp.office365.com",
+        "smtp_port": str(port_num),
+        "smtp_user": clean_user,
+        "smtp_password": smtp_password or "",
+        "smtp_use_tls": "1" if smtp_use_tls else "0",
+    }
+
+    conn = _connect(db_path, transactional=True)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for key, value in updates.items():
+            conn.execute(
+                "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+        _log_audit(
+            conn,
+            actor,
+            "actualizacion_correo",
+            f"Notificaciones={'ON' if email_enabled else 'OFF'}, modo={mode}, para={updates['email_to']}",
         )
         conn.execute("COMMIT")
     except Exception:
@@ -1343,6 +1427,47 @@ def decide_compensation_request(
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    finally:
+        conn.close()
+
+
+def get_compensation_notification_context(
+    request_id: int,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Obtiene los datos de una solicitud y los correos de almaceneros para notificar."""
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT c.*,
+                   e.full_name AS employee_name,
+                   e.email AS employee_email,
+                   e.role_title AS employee_role,
+                   e.department AS employee_department
+            FROM compensation_requests c
+            JOIN employees e ON e.id = c.employee_id
+            WHERE c.id = ?
+            """,
+            (request_id,),
+        ).fetchone()
+        if not row:
+            return None
+
+        almacenero_rows = conn.execute(
+            """
+            SELECT email
+            FROM employees
+            WHERE active = 1
+              AND LOWER(TRIM(role_title)) = 'almacenero'
+              AND TRIM(email) != ''
+            ORDER BY full_name ASC
+            """
+        ).fetchall()
+
+        ctx = dict(row)
+        ctx["almacenero_emails"] = [r["email"].strip().lower() for r in almacenero_rows]
+        return ctx
     finally:
         conn.close()
 
